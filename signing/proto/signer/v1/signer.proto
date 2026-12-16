@@ -1,0 +1,372 @@
+// ML-DSA signing service — API contract.
+//
+// SignerService is the *core* API (the two RPCs every client needs).
+// AdminService is the management / tracking surface used by the web UI and the CLI.
+syntax = "proto3";
+
+package signer.v1;
+
+option go_package = "mldsasigner/gen/signer/v1;signerv1";
+
+import "google/protobuf/timestamp.proto";
+
+// ---------------------------------------------------------------- enums ----
+
+// FIPS 204 parameter sets. Higher = bigger keys/signatures, higher security category.
+enum ParameterSet {
+  PARAMETER_SET_UNSPECIFIED = 0;
+  ML_DSA_44 = 1; // NIST category 2, lambda=128
+  ML_DSA_65 = 2; // NIST category 3, lambda=192  (default recommendation)
+  ML_DSA_87 = 3; // NIST category 5, lambda=256
+}
+
+enum SigningMode {
+  SIGNING_MODE_UNSPECIFIED = 0;
+  // FIPS 204 Algorithm 2: ML-DSA.Sign. The whole message goes into the signature
+  // computation. Message must be sent to the server (size-capped).
+  SIGNING_MODE_PURE = 1;
+  // FIPS 204 Algorithm 4: HashML-DSA.Sign. Signs M' = 0x01||len(ctx)||ctx||OID||PH(M).
+  // Client may send only PH(M) => works for multi-GB blobs.
+  SIGNING_MODE_HASH_ML_DSA = 2;
+}
+
+// Approved pre-hash functions for HashML-DSA (FIPS 204 §5.4 / Alg. 4).
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  SHA2_256 = 1;     // 32 B, collision strength 128
+  SHA2_384 = 2;     // 48 B, 192
+  SHA2_512 = 3;     // 64 B, 256
+  SHA2_512_256 = 4; // 32 B, 128
+  SHA3_256 = 5;     // 32 B, 128
+  SHA3_384 = 6;     // 48 B, 192
+  SHA3_512 = 7;     // 64 B, 256
+  SHAKE128 = 8;     // 32 B output, 128
+  SHAKE256 = 9;     // 64 B output, 256
+}
+
+enum TargetType {
+  TARGET_TYPE_UNSPECIFIED = 0;
+  TARGET_TYPE_FILE = 1;
+  TARGET_TYPE_IMAGE = 2;       // container / VM / disk image, or a picture
+  TARGET_TYPE_CERTIFICATE = 3; // X.509 (PEM or DER)
+  TARGET_TYPE_PUBLIC_KEY = 4;  // a key being endorsed
+  TARGET_TYPE_SERVICE = 5;     // a service identity / release statement
+  TARGET_TYPE_MANIFEST = 6;    // SBOM, release manifest, config bundle
+  TARGET_TYPE_OTHER = 7;
+}
+
+enum KeyState {
+  KEY_STATE_UNSPECIFIED = 0;
+  KEY_STATE_ACTIVE = 1;   // the primary: signs + verifies
+  KEY_STATE_RETIRED = 2;  // verify only (normal end of life), kept forever
+  KEY_STATE_REVOKED = 3;  // verify only, signatures distrusted (compromise)
+  KEY_STATE_PENDING = 4;  // published early so verifiers have it BEFORE first use; cannot sign yet
+  KEY_STATE_RETIRING = 5; // superseded; may still sign until signing_not_after (overlap), always verifies
+}
+
+// ------------------------------------------------------------- messages ----
+
+message Target {
+  TargetType type = 1;
+  string name = 2;                // human name, e.g. "release-2026.12.tar.zst" (required)
+  string uri = 3;                 // where it lives (optional)
+  string service = 4;             // target service / consumer, e.g. "payments-api@prod"
+  map<string, string> labels = 5; // free-form tracking labels (max 16)
+}
+
+message Digest {
+  HashAlgorithm algorithm = 1;
+  bytes value = 2;
+  uint64 source_size_bytes = 3; // size of the hashed content (informational, audited)
+}
+
+message SignRequest {
+  string key_id = 1;
+  Target target = 2;
+  SigningMode mode = 3;
+  oneof input {
+    bytes message = 4; // raw content (size-capped by the server)
+    Digest digest = 5; // client-computed PH(M), HASH_ML_DSA only
+  }
+  HashAlgorithm hash_algorithm = 6; // HASH_ML_DSA + `message` => server hashes with this
+  bytes context = 7;                // FIPS 204 context string, <= 255 bytes
+  string reason = 8;                // change-ticket / justification (audited)
+  string request_id = 9;            // client correlation id (audited, returned)
+  // key_id may be EMPTY: the service then signs with the current primary key.
+  // Callers that leave it empty are unaffected by key rotation.
+}
+
+message SignatureRecord {
+  string signature_id = 1;
+  string key_id = 2;
+  ParameterSet parameter_set = 3;
+  SigningMode mode = 4;
+  HashAlgorithm hash_algorithm = 5; // HASH_ML_DSA: the PH used. PURE: unspecified.
+  bytes context = 6;
+  // HASH_ML_DSA: the PH(M) that was embedded in M'.
+  // PURE: SHA-256(M) recorded *for audit only* (not part of what was signed).
+  Digest target_digest = 7;
+  Target target = 8;
+  string reason = 9;
+  string request_id = 10;
+  string actor = 11;
+  google.protobuf.Timestamp created_at = 12;
+  bytes signature = 13;
+  int64 audit_seq = 14; // audit-chain position of the SIGN_SUCCEEDED event
+}
+
+message SignResponse {
+  SignatureRecord record = 1;
+  bytes m_prime = 2; // HASH_ML_DSA only: exact M' that was signed (small)
+  repeated string warnings = 3; // e.g. "key is RETIRING: switch to the primary"
+}
+
+message KeyInfo {
+  string key_id = 1;
+  string label = 2;
+  ParameterSet parameter_set = 3;
+  string algorithm_oid = 4;
+  bytes public_key = 5;        // raw FIPS 204 pk bytes
+  string public_key_pem = 6;   // SPKI PEM (RFC 9881 style, parameters absent)
+  string fingerprint_sha256 = 7;
+  KeyState state = 8;
+  google.protobuf.Timestamp created_at = 9;
+  string created_by = 10;
+  google.protobuf.Timestamp retired_at = 11;
+  google.protobuf.Timestamp revoked_at = 12;
+  string revoke_reason = 13;
+  int64 signature_count = 14;
+  google.protobuf.Timestamp signing_not_before = 15;
+  google.protobuf.Timestamp signing_not_after = 16;  // end of overlap window (RETIRING/RETIRED)
+  string supersedes = 17;
+  string superseded_by = 18;
+  google.protobuf.Timestamp compromise_window_start = 19; // REVOKED: signatures before this are still trusted
+  bool is_primary = 20;       // the key used when Sign is called without key_id
+  bool signing_enabled = 21;  // can sign right now
+}
+
+message GetVerificationMaterialRequest {
+  // Provide exactly one. signature_id returns the key AND everything needed to
+  // verify that signature; key_id returns just the key.
+  string key_id = 1;
+  string signature_id = 2;
+}
+
+message GetVerificationMaterialResponse {
+  KeyInfo key = 1;
+  SignatureRecord signature = 2; // set when signature_id was given
+  bytes m_prime = 3;             // HASH_ML_DSA only
+  string bundle_json = 4;        // self-contained offline-verification bundle
+  repeated string notes = 5;     // human guidance, e.g. "key was revoked after signing"
+}
+
+
+service SignerService {
+  rpc Sign(SignRequest) returns (SignResponse);
+  rpc GetVerificationMaterial(GetVerificationMaterialRequest) returns (GetVerificationMaterialResponse);
+}
+
+// ---------------------------------------------------------------- admin ----
+
+message HashInfo {
+  HashAlgorithm algorithm = 1;
+  string name = 2;
+  string oid = 3;
+  uint32 digest_bytes = 4;
+  uint32 collision_bits = 5;
+}
+
+message ParamInfo {
+  ParameterSet parameter_set = 1;
+  string name = 2;
+  string oid = 3;
+  uint32 lambda = 4;
+  uint32 public_key_bytes = 5;
+  uint32 signature_bytes = 6;
+}
+
+message GetConfigRequest {}
+message GetConfigResponse {
+  repeated HashInfo hashes = 1;
+  repeated ParamInfo parameter_sets = 2;
+  uint64 max_message_bytes = 3;
+  bool enforce_hash_strength = 4;
+  bool demo_mode = 5;
+  string version = 6;
+  string key_backend = 7; // where private keys live (demo: Postgres)
+  string environment = 8;
+  string trust_file_name = 9;
+  int64 min_publish_lead_seconds = 10; // a key must be PENDING at least this long before it can become primary
+}
+
+message CreateKeyRequest {
+  ParameterSet parameter_set = 1;
+  string label = 2;
+  string key_id = 3;  // optional readable id, e.g. proj-myteam-non-production-2026-02
+  bool pending = 4;   // publish-only: cannot sign until RotateKey promotes it.
+                      // (A new key is PENDING anyway when a primary already exists.)
+}
+message CreateKeyResponse { KeyInfo key = 1; }
+
+message ListKeysRequest {
+  int32 limit = 1;   // 0 = all. Newest first.
+  bool light = 2;    // omit public key bytes/PEM (for polling UIs)
+}
+message ListKeysResponse {
+  repeated KeyInfo keys = 1;
+  int64 total = 2;
+  map<string, int64> counts_by_state = 3; // effective states: PENDING, ACTIVE, RETIRING, RETIRED, REVOKED
+}
+
+message SetKeyStateRequest {
+  string key_id = 1;
+  KeyState state = 2; // RETIRED or REVOKED
+  string reason = 3;  // required for REVOKED
+  google.protobuf.Timestamp compromise_window_start = 4; // REVOKED, optional
+}
+message SetKeyStateResponse { KeyInfo key = 1; }
+
+message ListSignaturesRequest {
+  string key_id = 1;
+  string signature_id = 2;
+  TargetType target_type = 3;
+  string actor = 4;
+  string target_name_contains = 5;
+  int32 limit = 6;      // default 50, max 500
+  int64 before_seq = 7; // pagination (audit_seq)
+  bytes digest = 8;     // find signatures whose recorded digest equals this (any algorithm)
+}
+message ListSignaturesResponse { repeated SignatureRecord signatures = 1; }
+
+message VerifyRequest {
+  // Shortcut: verify a stored signature. Mode/key/context/hash are taken from it.
+  string signature_id = 1;
+  // Or supply everything explicitly:
+  string key_id = 2;
+  bytes signature = 3;
+  SigningMode mode = 4;
+  HashAlgorithm hash_algorithm = 5;
+  bytes context = 6;
+  // The content to check the signature against:
+  oneof input {
+    bytes message = 7;
+    Digest digest = 8;
+  }
+}
+message VerifyResponse {
+  bool valid = 1;   // cryptographically valid
+  string detail = 2;
+  string key_state = 3;
+  bool trusted = 4; // valid AND key state/time window allows trusting it
+}
+
+message AuditEvent {
+  int64 seq = 1;
+  string event_id = 2;
+  google.protobuf.Timestamp time = 3;
+  string actor = 4;
+  string action = 5;
+  string subject_type = 6;
+  string subject_id = 7;
+  string details_json = 8;
+  string client_addr = 9;
+  string prev_hash = 10; // hex
+  string hash = 11;      // hex
+}
+
+message ListAuditEventsRequest {
+  string action = 1;
+  string actor = 2;
+  string subject_id = 3;
+  int32 limit = 4;      // default 100, max 1000
+  int64 before_seq = 5;
+}
+message ListAuditEventsResponse { repeated AuditEvent events = 1; }
+
+message VerifyAuditChainRequest {}
+message VerifyAuditChainResponse {
+  bool valid = 1;
+  int64 events_checked = 2;
+  int64 first_bad_seq = 3;
+  string message = 4;
+  string head_hash = 5;
+}
+
+message SeedDemoRequest {}
+message SeedDemoResponse {
+  KeyInfo key = 1;
+  repeated SignatureRecord signatures = 2;
+}
+
+message RotateKeyRequest {
+  string new_key_id = 1;      // must be PENDING
+  int64 overlap_seconds = 2;  // how long the old primary may keep signing (0 = stop immediately)
+  string reason = 3;
+  bool force = 4;             // emergency: skip the minimum publish lead time (audited)
+}
+message RotateKeyResponse {
+  KeyInfo new_primary = 1;
+  KeyInfo previous_primary = 2;
+  int64 trust_version = 3;
+}
+
+message GetTrustBundleRequest {}
+message GetTrustBundleResponse {
+  string file_name = 1;      // e.g. signing-np.json
+  string bundle_json = 2;    // the exact bytes that were signed
+  bytes signature = 3;       // detached ML-DSA signature by the trust root (context "signing-trust/v1")
+  string root_public_key_pem = 4;
+  string root_fingerprint_sha256 = 5;
+  int64 trust_version = 6;
+}
+
+// ---- rotation control: manual (immediate), automatic (interval), halt ----------------------
+
+message RotationPolicy {
+  string mode = 1;               // "manual" | "auto"
+  int64 interval_seconds = 2;    // auto: rotate every N seconds
+  int64 overlap_seconds = 3;     // how long the old primary keeps signing after each rotation
+  ParameterSet parameter_set = 4; // algorithm of auto-created keys
+  string key_prefix = 5;         // auto-created key ids: <prefix>-<utc time>-<rand>
+}
+message RotationStatus {
+  RotationPolicy policy = 1;
+  bool halted = 2;               // HALT: no rotation (manual or automatic) until resumed. Signing continues.
+  string halted_by = 3;
+  string halted_reason = 4;
+  google.protobuf.Timestamp halted_at = 5;
+  google.protobuf.Timestamp next_rotation_at = 6; // set only while mode=auto and not halted
+  google.protobuf.Timestamp last_rotation_at = 7;
+  google.protobuf.Timestamp server_time = 8;      // lets the UI draw an accurate "now" and countdown
+  string primary_key_id = 9;
+  int32 pending_count = 10;
+  int64 min_interval_seconds = 11;
+}
+message GetRotationStatusRequest {}
+message SetRotationPolicyRequest { RotationPolicy policy = 1; }
+message HaltRotationRequest { string reason = 1; }
+message ResumeRotationRequest {}
+message RotateNowRequest {
+  int64 overlap_seconds = 1; // -1 = use the policy's overlap
+  string reason = 2;
+  bool force = 3;            // emergency: skip the minimum publish lead time (audited)
+}
+
+service AdminService {
+  rpc GetConfig(GetConfigRequest) returns (GetConfigResponse);
+  rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
+  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
+  rpc SetKeyState(SetKeyStateRequest) returns (SetKeyStateResponse);
+  rpc ListSignatures(ListSignaturesRequest) returns (ListSignaturesResponse);
+  rpc Verify(VerifyRequest) returns (VerifyResponse);
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
+  rpc VerifyAuditChain(VerifyAuditChainRequest) returns (VerifyAuditChainResponse);
+  rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
+  rpc RotateNow(RotateNowRequest) returns (RotateKeyResponse);   // immediate: uses a pending key or creates one
+  rpc GetRotationStatus(GetRotationStatusRequest) returns (RotationStatus);
+  rpc SetRotationPolicy(SetRotationPolicyRequest) returns (RotationStatus);
+  rpc HaltRotation(HaltRotationRequest) returns (RotationStatus);
+  rpc ResumeRotation(ResumeRotationRequest) returns (RotationStatus);
+  rpc GetTrustBundle(GetTrustBundleRequest) returns (GetTrustBundleResponse);
+  rpc SeedDemo(SeedDemoRequest) returns (SeedDemoResponse); // only when DEMO_MODE=true
+}

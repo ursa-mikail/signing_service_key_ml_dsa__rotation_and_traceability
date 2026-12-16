@@ -1,0 +1,98 @@
+# Meta-monitoring: who watches the watchers. Prometheus, Thanos, MinIO and Alertmanager all monitor themselves,
+# plus a Watchdog that must ALWAYS fire (if it stops arriving, the alert pipeline is broken).
+groups:
+  - name: stack-pipeline
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none, area: monitoring, control: monitoring-pipeline }
+        annotations:
+          summary: "Always firing. If this stops reaching the receiver, alerting is broken."
+
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels: { severity: warning, area: monitoring, control: monitoring-coverage }
+        annotations: { summary: "Scrape target {{ $labels.job }}/{{ $labels.instance }} is down" }
+
+  - name: prometheus
+    rules:
+      - alert: PrometheusRuleEvaluationFailing
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        labels: { severity: critical, area: monitoring, control: monitoring-pipeline }
+        annotations: { summary: "Prometheus rules are failing to evaluate (alerts may be silently missing)" }
+      - alert: PrometheusNotConnectedToAlertmanager
+        expr: prometheus_notifications_alertmanagers_discovered < 1
+        for: 1m
+        labels: { severity: critical, area: monitoring, control: monitoring-pipeline }
+        annotations: { summary: "Prometheus has no Alertmanager: nothing can page" }
+      - alert: PrometheusNotificationsDropped
+        expr: increase(prometheus_notifications_dropped_total[5m]) > 0
+        labels: { severity: critical, area: monitoring, control: monitoring-pipeline }
+        annotations: { summary: "Prometheus dropped alert notifications" }
+      - alert: PrometheusTSDBCompactionsFailing
+        expr: increase(prometheus_tsdb_compactions_failed_total[1h]) > 0
+        labels: { severity: warning, area: monitoring, control: monitoring-pipeline }
+        annotations: { summary: "Prometheus local compactions are failing (blocks to upload may be missing)" }
+      - alert: PrometheusScrapeSlow
+        expr: prometheus_target_interval_length_seconds{quantile="0.99"} > 3 * 5
+        for: 10m
+        labels: { severity: warning, area: monitoring, control: monitoring-coverage }
+        annotations: { summary: "Scrapes are taking much longer than the configured interval" }
+
+  - name: thanos
+    rules:
+      - alert: ThanosSidecarPrometheusUnreachable
+        expr: thanos_sidecar_prometheus_up == 0
+        for: 2m
+        labels: { severity: critical, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos sidecar cannot reach Prometheus" }
+      - alert: ThanosSidecarUploadFailing
+        expr: increase(thanos_objstore_bucket_operation_failures_total{job="thanos-sidecar"}[15m]) > 0
+        labels: { severity: critical, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos sidecar fails to upload blocks to object storage (history is not being kept)" }
+      - alert: ThanosSidecarNoRecentUpload
+        # Prometheus cuts a block every 2h; the sidecar uploads each one. No upload for 5h (after 5h of uptime) = history is not being kept.
+        expr: (increase(thanos_shipper_uploads_total{job="thanos-sidecar"}[5h]) == 0) and on(job, instance) (time() - process_start_time_seconds{job="thanos-sidecar"} > 5 * 3600)
+        for: 10m
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos sidecar has uploaded no block to object storage for over 5 hours" }
+      - alert: ThanosSidecarShipperFailures
+        expr: increase(thanos_shipper_upload_failures_total{job="thanos-sidecar"}[30m]) > 0
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos shipper reports block upload failures" }
+      - alert: ThanosStoreObjectStoreFailing
+        expr: increase(thanos_objstore_bucket_operation_failures_total{job="thanos-store"}[15m]) > 0
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos store gateway cannot read object storage (old data is not queryable)" }
+      - alert: ThanosQueryNoStores
+        expr: sum(thanos_store_nodes_grpc_connections{job="thanos-query"}) < 2
+        for: 5m
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos Query sees fewer than 2 store endpoints (sidecar + store gateway)" }
+      - alert: ThanosCompactHalted
+        expr: thanos_compact_halted == 1
+        labels: { severity: critical, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos compactor HALTED on an unrecoverable error (overlapping/corrupt blocks)" }
+      - alert: ThanosCompactNotRunning
+        expr: rate(thanos_compact_iterations_total[2h]) == 0
+        for: 30m
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Thanos compactor has not completed an iteration in over 2 hours" }
+
+  - name: minio-alertmanager
+    rules:
+      - alert: MinioDown
+        expr: up{job="minio"} == 0
+        for: 1m
+        labels: { severity: critical, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Object storage (MinIO) is down: Thanos cannot upload or read history" }
+      - alert: MinioLowFreeSpace
+        expr: minio_cluster_capacity_usable_free_bytes / minio_cluster_capacity_usable_total_bytes < 0.15
+        for: 10m
+        labels: { severity: warning, area: monitoring, control: long-term-retention }
+        annotations: { summary: "Object storage has under 15% free space" }
+      - alert: AlertmanagerNotificationsFailing
+        expr: increase(alertmanager_notifications_failed_total[5m]) > 0
+        labels: { severity: critical, area: monitoring, control: monitoring-pipeline }
+        annotations: { summary: "Alertmanager failed to deliver notifications to {{ $labels.integration }}" }

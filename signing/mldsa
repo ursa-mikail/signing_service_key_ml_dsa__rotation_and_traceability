@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# ML-DSA Signer — one word to run it:   ./up | down | clean   (docker is hidden)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+b=$'\033[1m'; g=$'\033[32m'; y=$'\033[33m'; r=$'\033[31m'; d=$'\033[2m'; n=$'\033[0m'
+say() { printf '%s\n' "$*"; }
+die() { printf '%s✘ %s%s\n' "$r" "$*" "$n" >&2; exit 1; }
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "Docker is not installed. Get it from https://docs.docker.com/get-docker/"
+  docker info >/dev/null 2>&1 || die "Docker is installed but not running. Start Docker Desktop (or the docker service) and retry."
+  if docker compose version >/dev/null 2>&1; then DC=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then DC=(docker-compose)
+  else die "Docker Compose is missing (need 'docker compose' v2)."; fi
+}
+
+ensure_env() {
+  if [ ! -f .env ]; then
+    cp .env.example .env
+    key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    printf 'MASTER_KEY_HEX=%s\n' "$key" >> .env
+    say "${d}created .env with a fresh MASTER_KEY_HEX (wraps private keys stored in Postgres — demo only)${n}"
+  fi
+  set -a; . ./.env; set +a
+  UI_PORT=${UI_PORT:-8480}; API_PORT=${API_PORT:-8481}; GRPC_PORT=${GRPC_PORT:-8482}; PG_PORT=${PG_PORT:-8483}
+}
+
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+banner() {
+  cat <<EOT
+
+${g}${b}✔ ML-DSA Signer is up${n}
+
+  ${b}Web UI${n}      http://localhost:${UI_PORT}      ${y}← open this first${n}
+  ${b}REST API${n}    http://localhost:${API_PORT}      ${d}curl http://localhost:${API_PORT}/v1/config${n}
+  ${b}gRPC API${n}    localhost:${GRPC_PORT}             ${d}grpcurl -plaintext localhost:${GRPC_PORT} list${n}
+  ${b}Postgres${n}    localhost:${PG_PORT}             ${d}user/password/db: signer${n}
+
+  In the UI: ${b}Start here → Load demo data${n}, or create a key and sign something.
+  Sign a huge file from the terminal:  ${b}./mldsa cli sign --key KEY_ID --file ./big.iso${n}
+
+  ${b}./down${n}   stop (data kept)      ${b}./clean${n}   stop + delete ALL data and images
+  ${b}./mldsa logs${n}   follow logs           ${b}./mldsa status${n}  health check
+EOT
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in help|-h|--help) ;; *) need_docker ;; esac
+case "$cmd" in
+  up)
+    ensure_env
+    for p in "$UI_PORT" "$API_PORT" "$GRPC_PORT" "$PG_PORT"; do
+      if port_busy "$p"; then
+        # ok if it's our own stack already running
+        if ! "${DC[@]}" ps --status running 2>/dev/null | grep -q "$p"; then
+          die "Port $p is already in use. Free it or change the *_PORT values in .env, then run ./up again."
+        fi
+      fi
+    done
+    say "${b}Building and starting (first run downloads images — a few minutes)…${n}"
+    "${DC[@]}" up -d --build --wait || { say; say "${r}Start-up failed. Last backend logs:${n}"; "${DC[@]}" logs --tail 30 backend || true; exit 1; }
+    banner ;;
+  down)
+    "${DC[@]}" --profile tools down --remove-orphans
+    say "${g}✔ stopped.${n} Your keys, signatures and audit log are kept (${b}./up${n} resumes). Delete everything with ${b}./clean${n}." ;;
+  clean)
+    say "${r}${b}This deletes ALL keys, signatures and audit events, plus the images built for this project.${n}"
+    if [ "${1:-}" != "-y" ]; then read -r -p "Type 'delete' to continue: " a; [ "$a" = "delete" ] || die "aborted"; fi
+    "${DC[@]}" --profile tools down --volumes --remove-orphans --rmi local
+    say "${g}✔ clean.${n} (.env kept; delete it to also rotate the master key)" ;;
+  status)
+    ensure_env
+    "${DC[@]}" ps
+    if curl -fsS "http://localhost:${API_PORT}/healthz" >/dev/null 2>&1; then say "${g}API healthy${n}  → http://localhost:${UI_PORT}"; else say "${y}API not responding${n} — try ./mldsa logs"; fi ;;
+  logs) "${DC[@]}" logs -f --tail 100 "$@" ;;
+  cli)
+    ensure_env
+    "${DC[@]}" up -d --wait backend >/dev/null
+    exec "${DC[@]}" --profile tools run --rm -v "$PWD:/work" -w /work signctl "$@" ;;
+  smoke)
+    ensure_env
+    B="http://localhost:${API_PORT}"; j() { grep -o "\"$1\":\"[^\"]*\"" | head -1 | cut -d'"' -f4; }
+    body='{"mode":"SIGNING_MODE_PURE","target":{"type":"TARGET_TYPE_OTHER","name":"smoke"},"message":"aGVsbG8="}'
+    R=$(curl -sS -XPOST "$B/v1/sign" -d "$body")             # no key_id => current primary
+    if ! echo "$R" | grep -q signatureId; then               # fresh install: no primary yet
+      curl -fsS -XPOST "$B/v1/keys" -d '{"parameterSet":"ML_DSA_65","label":"smoke"}' >/dev/null
+      R=$(curl -fsS -XPOST "$B/v1/sign" -d "$body")
+    fi
+    S=$(echo "$R" | j signatureId); K=$(echo "$R" | j keyId); say "signature  $S  (key $K)"
+    curl -fsS -XPOST "$B/v1/verify" -d "{\"signatureId\":\"$S\",\"message\":\"aGVsbG8=\"}" | grep -q '"trusted":true' && say "${g}verify     valid + trusted${n}" || die "verify failed"
+    curl -fsS "$B/v1/trust-bundle" | grep -q '"trustVersion"' && say "${g}trust bundle signed and served${n}" || die "trust bundle failed"
+    curl -fsS -XPOST "$B/v1/audit/verify" | grep -q '"valid":true' && say "${g}audit chain intact${n}" || die "audit chain broken" ;;
+  help|-h|--help|*)
+    cat <<EOT
+${b}./up${n}          build + start everything, print the localhost URLs
+${b}./down${n}        stop (keeps your data)
+${b}./clean${n}       stop and delete ALL data + images   (add -y to skip the prompt)
+${b}./mldsa status${n}  health      ${b}./mldsa logs${n} [service]
+${b}./mldsa cli …${n}   signctl (sign / verify / config) — e.g. ./mldsa cli sign --key KEY --file big.iso
+${b}./mldsa smoke${n}   30-second end-to-end check against the running stack
+EOT
+    ;;
+esac

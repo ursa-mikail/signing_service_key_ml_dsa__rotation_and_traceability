@@ -1,0 +1,227 @@
+name: mldsa-signer
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: signer
+      POSTGRES_PASSWORD: signer
+      POSTGRES_DB: signer
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${PG_PORT:-8483}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U signer -d signer"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build: { context: ./backend, target: signerd }
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://signer:signer@postgres:5432/signer?sslmode=disable
+      # DEMO ONLY: private seeds are stored in Postgres, wrapped with this key.
+      MASTER_KEY_HEX: ${MASTER_KEY_HEX:?run ./mldsa up (it creates .env)}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-16777216}
+      ENFORCE_HASH_STRENGTH: ${ENFORCE_HASH_STRENGTH:-true}
+      DETERMINISTIC_SIGNING: ${DETERMINISTIC_SIGNING:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-non-production}
+      TRUST_FILE_NAME: ${TRUST_FILE_NAME:-signing-np.json}
+      TRUST_CONTEXT: ${TRUST_CONTEXT:-}
+      TRUST_TTL_HOURS: ${TRUST_TTL_HOURS:-168}
+      AUTO_ROTATION_MIN_SECONDS: ${AUTO_ROTATION_MIN_SECONDS:-1}
+      MIN_PUBLISH_LEAD_SECONDS: ${MIN_PUBLISH_LEAD_SECONDS:-0}
+      METRICS_ADDR: ":9100"
+      AUDIT_VERIFY_INTERVAL_SECONDS: ${AUDIT_VERIFY_INTERVAL_SECONDS:-60}
+    ports:
+      - "127.0.0.1:${API_PORT:-8481}:8081"
+      - "127.0.0.1:${GRPC_PORT:-8482}:9090"
+      - "127.0.0.1:${METRICS_PORT:-8484}:9100"   # Prometheus metrics (never proxied through the UI)
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:${UI_PORT:-8480}:80"
+
+  # `./mldsa cli …` — command-line client (streams multi-GB files, verifies offline)
+  signctl:
+    profiles: ["tools"]
+    build: { context: ./backend, target: signctl }
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      SIGNER_ADDR: backend:9090
+
+  # ═══════════════════════════ OBSERVABILITY (profile "observability") ═══════════════════════════
+  # What watches what:  sigprobe ─┐
+  #   signerd /metrics, postgres-exporter, nginx-exporter, minio, thanos-*, alertmanager, grafana ─► Prometheus ─► Alertmanager
+  #   Prometheus ─(2h blocks)─► Thanos sidecar ─► MinIO (object store) ◄─ Thanos store/compact ◄─ Thanos query ◄─ Grafana
+
+  sigprobe:                       # synthetic end-to-end canary: sign → verify → offline verify → trust bundle checks
+    profiles: ["observability"]
+    build: { context: ./backend, target: sigprobe }
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      SIGNER_ADDR: backend:9090
+      PROBE_INTERVAL: ${PROBE_INTERVAL:-15s}
+      LISTEN: ":9101"
+
+  postgres-exporter:              # database health: up, connections, deadlocks, size, transactions
+    profiles: ["observability"]
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATA_SOURCE_NAME: postgresql://signer:signer@postgres:5432/signer?sslmode=disable
+
+  nginx-exporter:                 # reverse-proxy health: up, connections, requests
+    profiles: ["observability"]
+    image: nginx/nginx-prometheus-exporter:1.2.0
+    command: ["--nginx.scrape-uri=http://frontend/stub_status"]
+    depends_on: [frontend]
+
+  prometheus:                     # short-term TSDB (6h) + rule evaluation + alerts
+    profiles: ["observability"]
+    image: prom/prometheus:v2.53.1
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.min-block-duration=2h      # Thanos requirement: no local compaction beyond 2h blocks
+      - --storage.tsdb.max-block-duration=2h
+      - --storage.tsdb.retention.time=6h          # long-term history lives in Thanos/MinIO
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - promdata:/prometheus
+    ports: ["127.0.0.1:${PROM_PORT:-8490}:9090"]
+
+  minio:                          # S3-compatible object store for Thanos blocks (demo credentials!)
+    profiles: ["observability"]
+    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_PROMETHEUS_AUTH_TYPE: public          # lets Prometheus scrape /minio/v2/metrics/cluster
+    volumes: [miniodata:/data]
+    ports: ["127.0.0.1:${MINIO_PORT:-8494}:9001"]
+
+  minio-init:                     # creates the "thanos" bucket, then exits
+    profiles: ["observability"]
+    image: minio/mc:RELEASE.2024-06-12T14-34-03Z
+    depends_on: [minio]
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 60); do mc alias set local http://minio:9000 minioadmin minioadmin >/dev/null 2>&1 && break; sleep 1; done
+        mc mb --ignore-existing local/thanos
+
+  thanos-sidecar:                 # ships Prometheus blocks to MinIO and exposes Prometheus to Thanos Query
+    profiles: ["observability"]
+    image: quay.io/thanos/thanos:v0.35.1
+    user: "65534:65534"
+    command:
+      - sidecar
+      - --tsdb.path=/prometheus
+      - --prometheus.url=http://prometheus:9090
+      - --objstore.config-file=/etc/thanos/objstore.yml
+      - --grpc-address=0.0.0.0:10901
+      - --http-address=0.0.0.0:10902
+    volumes:
+      - ./observability/thanos:/etc/thanos:ro
+      - promdata:/prometheus
+    depends_on:
+      prometheus: { condition: service_started }
+      minio-init: { condition: service_completed_successfully }
+
+  thanos-store:                   # store gateway: serves OLD data from MinIO
+    profiles: ["observability"]
+    image: quay.io/thanos/thanos:v0.35.1
+    user: "65534:65534"
+    command:
+      - store
+      - --data-dir=/data
+      - --objstore.config-file=/etc/thanos/objstore.yml
+      - --sync-block-duration=1m                  # demo: notice new blocks quickly (default 3m)
+      - --grpc-address=0.0.0.0:10901
+      - --http-address=0.0.0.0:10902
+    volumes:
+      - ./observability/thanos:/etc/thanos:ro
+      - thanosstore:/data
+    depends_on:
+      minio-init: { condition: service_completed_successfully }
+
+  thanos-compact:                 # compacts + downsamples + applies retention to the bucket (run exactly ONE)
+    profiles: ["observability"]
+    image: quay.io/thanos/thanos:v0.35.1
+    user: "65534:65534"
+    command:
+      - compact
+      - --wait
+      - --data-dir=/data
+      - --objstore.config-file=/etc/thanos/objstore.yml
+      - --retention.resolution-raw=30d
+      - --retention.resolution-5m=90d
+      - --retention.resolution-1h=365d
+      - --http-address=0.0.0.0:10902
+    volumes:
+      - ./observability/thanos:/etc/thanos:ro
+      - thanoscompact:/data
+    depends_on:
+      minio-init: { condition: service_completed_successfully }
+
+  thanos-query:                   # ONE query endpoint over fresh (sidecar) + historical (store) data
+    profiles: ["observability"]
+    image: quay.io/thanos/thanos:v0.35.1
+    command:
+      - query
+      - --http-address=0.0.0.0:10902
+      - --grpc-address=0.0.0.0:10901
+      - --endpoint=thanos-sidecar:10901
+      - --endpoint=thanos-store:10901
+      - --query.replica-label=replica
+    depends_on: [thanos-sidecar, thanos-store]
+    ports: ["127.0.0.1:${THANOS_PORT:-8491}:10902"]
+
+  alertmanager:                   # routes alerts (demo receiver: logged by sigprobe)
+    profiles: ["observability"]
+    image: prom/alertmanager:v0.27.0
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./observability/alertmanager:/etc/alertmanager:ro
+      - amdata:/alertmanager
+    ports: ["127.0.0.1:${ALERTMANAGER_PORT:-8492}:9093"]
+
+  grafana:                        # dashboards, reading through Thanos Query
+    profiles: ["observability"]
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"           # DEMO: no login. Put real auth in front for production.
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/signer-security.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    depends_on: [thanos-query]
+    ports: ["127.0.0.1:${GRAFANA_PORT:-8493}:3000"]
+
+volumes:
+  pgdata:
+  promdata:
+  miniodata:
+  thanosstore:
+  thanoscompact:
+  amdata:
+  grafanadata:

@@ -1,0 +1,137 @@
+// Every question from the ML-DSA signing-service coverage review, answered about THIS service.
+// status: yes = covered · partial = partly covered (read the answer) · no = NOT covered (a gap you must close elsewhere)
+// page: the screen in this app where it is handled.
+const Q = (q, status, a, page) => ({ q, status, a, page });
+
+export const AREAS = [
+  { id: 'scope', title: '1. Scope and algorithm choices', items: [
+    Q('Which ML-DSA parameter sets are supported: ML-DSA-44, -65, -87?', 'yes', 'All three. You choose one per key when you create it; ML-DSA-65 is the recommended default.', 'keys'),
+    Q('Is the service signing pure ML-DSA or pre-hash ML-DSA? If pre-hash, which hash and encoding?', 'yes', 'Both. Pure ML-DSA signs the whole message (small objects). HashML-DSA signs the hash: SHA-2, SHA-3 or SHAKE variants. The hash OID (DER-encoded) and the digest are inside the signed bytes M′, so the hash choice cannot be swapped later. A strength policy refuses hashes weaker than the key (ENFORCE_HASH_STRENGTH).', 'sign'),
+    Q('Is the ctx context string used? How is it bound to the application/tenant/use case?', 'partial', 'Used and recorded on every signature (up to 255 bytes, inside the signed bytes). The default is mldsa-signer/<environment>/v1 and it is published in the trust bundle so verifiers can require it. Binding a context to a tenant or application is by convention: the caller chooses it, the service does not map callers to contexts.', 'sign'),
+    Q('Is signing deterministic or hedged? What is the policy and test coverage for both?', 'partial', 'Hedged (fresh randomness) by default, which is the FIPS 204 default. DETERMINISTIC_SIGNING=true switches to deterministic. The automated tests exercise hedged mode; deterministic mode is not separately tested.', null),
+    Q('Are keys represented as raw ML-DSA keys, certificates, or both? What certificate/profile format?', 'partial', 'Raw keys only (public key as PEM, with a SHA-256 fingerprint). You can sign a certificate’s bytes as an attestation, but the service is not a CA: it issues no X.509 certificates and defines no certificate profile.', 'keys'),
+    Q('Are hybrid signatures or dual signatures required during migration?', 'no', 'Not supported. During rotation old and new keys overlap, but each signature has one key. If you need classical + ML-DSA together, run both signers and store both signatures.', null),
+    Q('What compliance regime applies: FIPS 204, FIPS 140-3/HSM, internal policy, contracts?', 'partial', 'The algorithm follows FIPS 204 (Cloudflare circl, tested upstream against NIST vectors). The service is NOT a FIPS 140-3 validated module and keys are not in an HSM, so it cannot satisfy a requirement for validated cryptography as shipped.', null),
+  ] },
+  { id: 'lifecycle', title: '2. Key lifecycle and key management', items: [
+    Q('How are ML-DSA keys generated? Inside an HSM? From a seed? Entropy source and audit?', 'partial', 'From a 32-byte seed read from the operating system’s secure random generator inside the service. The seed is stored wrapped (AES-256-GCM, bound to the key ID). Every creation is an audit event. HSM generation is a prepared seam (KeyBackend) but not implemented.', 'keys'),
+    Q('How are private keys backed up, restored, replicated, and zeroized?', 'partial', 'Backed up with the Postgres database (wrapped seeds). Whoever holds MASTER_KEY_HEX can unwrap them, so back that key up separately: lose it and the keys are unusable. There is no replication logic and no zeroization or destroy operation.', null),
+    Q('Who can approve key creation, activation, rotation, revocation, and destruction?', 'no', 'Anyone who can reach the API can do all of them. The actor is recorded in the audit trail but the name is NOT authenticated (demo X-Actor header). There is no approval workflow or dual control. Put real authentication in front and add approvals before production.', 'keys'),
+    Q('How are key IDs, versions, owners, purposes, and validity periods represented?', 'partial', 'Readable key ID, label, creator, algorithm, SHA-256 fingerprint, state and a signing window (from / until). "Purpose" is only the label, and there is no tenant or owner model beyond the creator.', 'keys'),
+    Q('What is the routine rotation schedule, and what triggers emergency rotation?', 'yes', 'Rotate by hand, on an automatic interval, or halt rotation. KEY_MAX_AGE_DAYS (default 90) drives warnings 30, 7 and 1 day before a rotation is due. Emergency: revoke with a compromise start time and promote a pending key, using the audited override of the publish lead time.', 'rotation'),
+    Q('What happens on suspected key compromise versus routine rotation?', 'yes', 'Routine: the old key becomes Retiring, then verify-only; every signature it made stays valid. Compromise: you revoke it with a reason and a compromise start time. Signatures from before that time stay trusted, signatures from after it are distrusted. The signature trace shows which case applied.', 'keys'),
+    Q('How long must old public keys and certificates be retained?', 'yes', 'The service never deletes keys, trust bundles or audit events, so the technical answer is forever. The legal or audit retention period is yours to set; make sure backups last at least that long.', null),
+    Q('How are old private keys protected after they stop signing, and when are they destroyed?', 'partial', 'A retired or revoked key can never sign again (enforced by the service) but its wrapped seed stays in the database exactly like the others. There is no destruction step. Decide your destruction policy and implement it in your key backend or HSM.', 'keys'),
+  ] },
+  { id: 'rotation', title: '3. Key rotation design', items: [
+    Q('Is the new public key published and trusted before the new private key starts signing?', 'yes', 'Yes: a new key is created Pending and appears in the signed trust bundle before it can sign. MIN_PUBLISH_LEAD_SECONDS can require it to have been published for a minimum time.', 'rotation'),
+    Q('Is there an overlap period with both old and new keys active?', 'yes', 'Yes. At cutover the old key becomes Retiring and may keep signing for the overlap you choose (default 24 h in the UI), so in-flight jobs finish.', 'keys'),
+    Q('Which requests are signed with the old key versus the new key?', 'yes', 'A Sign call with no key ID uses whichever key is primary at that moment. A caller that pins the old key ID keeps getting it during the overlap, with a warning, and is refused afterwards.', 'sign'),
+    Q('Is dual signing needed during transition? Who validates both signatures?', 'no', 'Not needed here and not offered: the overlap window plus publish-before-use means verifiers already trust the new key at cutover.', null),
+    Q('How are verifiers told about the new key?', 'yes', 'Through a signed trust bundle (signing-<env>.json + signature) that verifiers fetch. Verifiers that name themselves are tracked, so you can see who has the version that lists the new key.', 'consumers'),
+    Q('How are old public keys and certificates kept available for validation?', 'yes', 'Old keys stay in the bundle forever as Retired (verify-only). A verifier using --previous rejects any bundle that deletes a key or un-revokes one.', 'trust'),
+    Q('What is the rollback plan if the new key is misconfigured or compromised?', 'yes', 'Roll forward, never back: publish another new key and promote it. A key can only be promoted from Pending, so a used key is never re-promoted. A compromised new key is revoked like any other.', 'keys'),
+    Q('How does rotation work across multiple tenants, regions, HSMs, and failover replicas?', 'no', 'It does not. This is one service instance with one primary key and one trust root. Multi-tenant, multi-region or replicated rotation needs a design of its own.', null),
+    Q('How do you avoid a "rotation gap" where signatures are issued under a key verifiers do not yet trust?', 'yes', 'Three layers: publish-before-use (Pending), the minimum publish lead time, and the readiness check that lists which verifiers have not yet fetched the bundle that contains the new key. The readiness check is advice, only the lead time is enforced. Verifiers also refuse signatures from a key that was still Pending.', 'rotation'),
+  ] },
+  { id: 'signing', title: '4. Signing service behavior', items: [
+    Q('How does the service select the signing key: by tenant, purpose, key ID, policy, or version?', 'partial', 'By key ID, or the current primary when none is given (recommended). There is no routing by tenant, purpose or policy.', 'sign'),
+    Q('Is the signing request authenticated and authorized? Can a caller request a specific key version?', 'no', 'No authentication or authorization: the caller name is an unverified header. Any caller can pin any key that is still allowed to sign. Add mTLS or OIDC and per-key permissions before production.', null),
+    Q('Is the request bound to a context, tenant, payload type, and timestamp to prevent replay/misuse?', 'partial', 'Only the context and the content (or its digest) are inside the signed bytes. Target name, type, service, caller and time are recorded in the audit trail but are NOT signed. Anything that must not be replayed elsewhere belongs in the context or the content.', 'sign'),
+    Q('Is signing idempotent? How are duplicate requests handled?', 'partial', 'A request ID is recorded, but duplicates are not detected: sending the same request twice produces two signatures.', null),
+    Q('How are concurrency, rate limits, quotas, and backpressure handled?', 'no', 'Only a maximum message size. There are no rate limits, quotas or backpressure; add them in front of the service.', null),
+    Q('What happens when the HSM/key is unavailable? Is there a fallback key, and is that safe?', 'yes', 'Signing fails with a clear error. There is deliberately no fallback: the service never signs with a retired, revoked or pending key, and with no primary it tells you to create or promote one.', 'notices'),
+    Q('Are signing operations audited with key ID, request ID, caller, context, and result?', 'yes', 'Yes, including rejected attempts (SIGN_REJECTED). Events are chained with SHA-256 so edits or deletions are detectable.', 'audit'),
+    Q('How are errors returned without leaking key material or side-channel information?', 'partial', 'Internal failures return a generic message and log the detail server-side; seeds never appear in responses. Resistance to timing and other side channels is whatever the underlying library provides and has not been assessed here.', null),
+  ] },
+  { id: 'validation', title: '5. Signature validation continuity', items: [
+    Q('Can verifiers discover and trust the correct public key for every historical signature?', 'yes', 'Every signature record names its key; the verification bundle for a signature contains that key, and the trust bundle lists all keys ever used. Verifiers pin the trust root fingerprint.', 'signatures'),
+    Q('Are old public keys retained at least as long as signatures may need validation?', 'yes', 'Never deleted, see "How long must old public keys be retained".', 'trust'),
+    Q('How are revocation status, CRL/OCSP, certificate expiry, and trust-anchor updates handled?', 'partial', 'There are no certificates, so no CRL/OCSP. Revocation lives in the signed trust bundle, which has an expiry (TRUST_TTL_HOURS) and an ever-increasing version to stop rollback. The trust root key itself cannot be rotated yet.', 'trust'),
+    Q('Is timestamping or long-term validation required for signatures that outlive the certificate/key?', 'no', 'Not provided. The signing time is the service’s own clock (audit trail), not a trusted timestamp. If signatures must outlive the service, add RFC 3161 timestamps.', null),
+    Q('What happens to old signatures if a key is revoked for compromise versus retired normally?', 'yes', 'Retired normally: all stay valid. Revoked: only signatures made inside the compromise window are distrusted; with no window given, all of that key’s signatures are.', 'signatures'),
+    Q('Are verifiers tested against signatures produced by every previous key version?', 'yes', 'The service tests sign under a key, rotate, and verify the old signature again, including after revocation. Your own verifiers need the same test: keep a signature from every key and check it on each release.', null),
+    Q('How are trust-store updates distributed, and how do you prevent verifiers deleting old keys too early?', 'yes', 'Through the signed bundle. signctl trust verify --previous rejects a new bundle that drops a key or un-revokes one, and --min-version rejects an older bundle.', 'trust'),
+    Q('If a key is compromised, what is the policy for signatures made under it? Re-sign? Timestamp? Notify? Invalidate?', 'partial', 'Invalidate: signatures inside the window are distrusted. The Revoke screen shows how many, a Notice tells you to re-sign them, and the Signatures page can filter by key. Re-signing and notifying the people who hold those signatures are manual.', 'keys'),
+  ] },
+  { id: 'security', title: '6. Security and implementation coverage', items: [
+    Q('Are ML-DSA private keys protected in an HSM or equivalent boundary?', 'no', 'No. Wrapped seeds live in Postgres. This is a demo setting; use an HSM or KMS via the KeyBackend seam.', null),
+    Q('Are side-channel, fault-injection, and randomness requirements addressed?', 'partial', 'Randomness: hedged signing uses fresh random bytes. Side-channel and fault-injection resistance are inherited from the library and were not evaluated.', null),
+    Q('Are seed handling, key import/export, and zeroization covered?', 'partial', 'Seeds are wrapped and bound to their key ID. There is no import or export API (good) and no zeroization step.', null),
+    Q('Is the implementation FIPS-validated or using a validated module where required?', 'no', 'No.', null),
+    Q('Are dependencies, firmware, and HSM supply chain controlled?', 'partial', 'The crypto library is vendored with a documented small patch. But no go.sum is committed (the Docker build runs go mod tidy) and base images are not pinned by digest, so dependency hashes are not locked. Fix: run go mod tidy, commit go.sum, pin images. There is no HSM or firmware here.', null),
+    Q('Are logs and audit records protected and retained?', 'yes', 'Database triggers refuse update, delete and truncate on the audit and signature tables, and every event is hash-chained (Verify hash chain). A database superuser could still bypass triggers, so anchor the latest chain hash outside the database.', 'audit'),
+    Q('Is there separation of duties between key administrators and signing-service operators?', 'no', 'No roles exist. Everyone with API access can administer keys and sign.', null),
+  ] },
+  { id: 'ops', title: '7. Availability and operations', items: [
+    Q('What is the HA/DR design for the signing service and HSM?', 'no', 'None: one service instance and one database.', null),
+    Q('Can the service sign during a regional failure, HSM failover, or key rotation?', 'partial', 'During rotation: yes, that is the point of publish-before-use and the overlap. During a failure of the host or database: no.', 'rotation'),
+    Q('What monitoring exists for signing latency, error rate, key usage, and rotation age?', 'partial', 'Key usage (signature counts) and rotation age or due date are visible in Keys and Notices. There is no metrics endpoint for latency or error rate; rejected signings are in the audit trail.', 'notices'),
+    Q('What is the incident-response runbook for key compromise, HSM failure, and trust-store failure?', 'partial', 'The README has runbooks for scheduled rotation and emergency revocation. Nothing is written for HSM failure (no HSM) or trust-store failure.', null),
+    Q('Are rotation and compromise drills performed regularly?', 'no', 'Nothing schedules them. The Halt and emergency-override controls let you rehearse safely; put drills in your calendar.', 'rotation'),
+    Q('How are customers notified of key changes, revocations, and trust-store updates?', 'partial', 'In the app: the Notices page and sidebar badge, the change feed, and the Verifiers page. Nothing is pushed by email, chat or webhook; poll /v1/notices if you need that.', 'notices'),
+  ] },
+  { id: 'tests', title: '8. Test coverage', items: [
+    Q('Known-answer tests and official ML-DSA test vectors?', 'partial', 'Hash known-answer tests and a byte-layout test for M′ run here. The ML-DSA primitive itself is tested upstream against NIST vectors; those are not re-run in this repository.', null),
+    Q('Negative tests: malformed keys, wrong context, wrong parameter set, invalid signatures?', 'partial', 'Covered: tampered content, too-weak hash, digest sent to pure mode, oversize message, signing with a revoked key. Not covered: malformed keys and wrong parameter sets.', null),
+    Q('Interoperability tests with independent ML-DSA verifiers?', 'no', 'Not done. Cross-check a few signatures with a second FIPS 204 implementation before relying on this.', null),
+    Q('End-to-end tests for sign → publish key → verify → rotate → verify old and new?', 'yes', 'Yes, against a real Postgres.', null),
+    Q('Rotation tests: pre-publish, overlap, rollback, emergency rotation?', 'yes', 'Pre-publish lead time, overlap, manual, automatic, halt and emergency override are tested. Rollback is roll-forward by design.', 'rotation'),
+    Q('Compromise tests: revoke, notify, stop signing, re-sign policy?', 'partial', 'Revoke, stop signing and the compromise-window verdicts are tested, and the notice appears. Re-signing is manual and not tested.', null),
+    Q('Concurrency, load, failover, and HSM-unavailable tests?', 'no', 'None.', null),
+    Q('Validation tests using archived old public keys and expired certificates with timestamps?', 'partial', 'Archived old keys: yes. Certificates and timestamps do not exist here.', null),
+    Q('Audit-log and access-control tests?', 'partial', 'Audit chain integrity is tested. There is no access control to test.', null),
+  ] },
+  { id: 'trace', title: '9. Traceability: keys, signatures, key validity, signature validity', items: [
+    Q('Does every signature resolve to a unique, versioned key ID, and can a verifier retrieve the correct historical public key?', 'yes', 'Yes. Click any signature to see its key, its fingerprint and its public key.', 'signatures'),
+    Q('Are key metadata (trusted from/until, why retired, context) recorded at rotation time, not added later?', 'yes', 'Yes. The lifecycle record (published at which trust version, why it stopped: rotated, retired or revoked, plus the note) is written when the change happens. The context is recorded on each signature.', 'signatures'),
+    Q('Can a user FIND a signature or key by topic, name or approximate date, instead of already knowing it?', 'yes', 'Yes. The search box (top of every screen, with autocomplete) and the Find page match a file name, service, who signed, reason, labels, request ID, key label or fingerprint, and the first characters of a content hash. All words must match, and you can limit to a date range. Open a signature there to see its key and whether it is still valid.', 'find'),
+    Q('Can I tell which key was in service on a given date?', 'yes', 'Yes: Find → “Which key was in service on a given day?” gives the primary key and any older key still inside its overlap window at that moment.', 'find'),
+    Q('Can a verifier distinguish cryptographic validity from policy acceptance when a key has expired or been revoked?', 'yes', 'Yes: the trace gives three separate answers: was the key allowed to sign then, is the math right, would a verifier accept it today.', 'signatures'),
+    Q('Do audit-log entries remain verifiable after key rotation, using archived verification keys?', 'yes', 'The audit chain uses plain SHA-256, not signing keys, so rotation cannot break it.', 'audit'),
+    Q('Is there a transparency log or equivalent append-only mechanism so users can detect unexpected key changes?', 'partial', 'An append-only hash-chained audit trail and an ever-increasing trust version that verifiers can check. There is no public transparency log and no third-party auditor.', 'audit'),
+    Q('For long-lived signatures, is LTV or timestamping in place so validation survives certificate expiry?', 'no', 'No (see timestamping above).', null),
+    Q('If ctx is used, is it stable, documented, and part of the verification requirement?', 'yes', 'The default context is published in the trust bundle and verifiers can require it; a signature made with another context is flagged in the trace.', 'trust'),
+  ] },
+  { id: 'ux', title: '10. User experience: never miss a change, never be lost', items: [
+    Q('Can a user see, in one place, every key that affects them, its status, and its validity window?', 'yes', 'Keys lists every key with state, algorithm and signing window; Rotation shows them moving through their life.', 'keys'),
+    Q('Are advance warnings sent at configured intervals before expiry or rotation?', 'partial', 'Warnings appear at 30, 7 and 1 day before a rotation is due (schedule or KEY_MAX_AGE_DAYS) on Notices and in the sidebar badge. They are shown, not sent.', 'notices'),
+    Q('Is there an impact-preview step that identifies who will be affected before a destructive key action?', 'yes', 'Rotate, Retire and Revoke each show what the key signed, which services used it, and which verifiers are not ready, before you confirm.', 'keys'),
+    Q('Do notifications include a concrete next action and a deadline, not just a status change?', 'yes', 'Every notice has a "Do this" and, where one exists, a deadline.', 'notices'),
+    Q('Can the user refresh the new key and verify that the refresh succeeded before the old key is disabled?', 'partial', 'The readiness check shows which verifiers have fetched the bundle that lists the new key. It proves they fetched it, not that they applied it, and it advises rather than blocks.', 'consumers'),
+    Q('Are old public keys and verification material kept available so existing signatures do not break?', 'yes', 'Yes, never removed.', 'trust'),
+    Q('Does the rotation flow avoid forced downtime and avoid re-promoting a used key?', 'yes', 'Yes on both: overlap keeps signing running, and only Pending keys can be promoted.', 'rotation'),
+    Q('Is there a self-service path for routine rotation, with logs and least privilege?', 'partial', 'Self-service and audited, in the UI and CLI. Least privilege does not exist yet (no roles).', 'rotation'),
+  ] },
+];
+
+export const ALL = AREAS.flatMap((a) => a.items.map((i) => ({ ...i, area: a.id })));
+export const COUNTS = ALL.reduce((c, i) => ({ ...c, [i.status]: (c[i.status] ?? 0) + 1 }), { yes: 0, partial: 0, no: 0 });
+
+// The four headline questions, answered with where to act.
+export const BIG = [
+  { id: 'which', q: 'What are the questions to ask so the ML-DSA signing service is well covered?',
+    a: 'Everything on this page: eight areas (scope, key lifecycle, rotation design, signing behaviour, validation continuity, security, operations, tests) plus traceability and user experience. Each question has a status for this service, so you can see what is covered, what is partly covered and what is your job to close.' },
+  { id: 'rotation', q: 'How does key rotation work?',
+    steps: [
+      ['Publish', 'Create the next key. It is Pending: listed in the trust bundle, not yet able to sign.', 'keys'],
+      ['Wait until verifiers have it', 'The readiness check names any verifier that has not fetched the bundle that lists the new key.', 'consumers'],
+      ['Rotate', 'Promote it. It becomes primary; callers that name no key switch automatically. Review the impact preview first.', 'keys'],
+      ['Overlap', 'The old key (Retiring) can still sign for the overlap you chose, then becomes verify-only forever.', 'rotation'],
+      ['Check', 'Notices shows anything still needing action; the old key’s signatures keep validating.', 'notices'],
+    ],
+    emergency: 'Emergency (suspected compromise): publish a new key, revoke the old one with the time the compromise began, promote the new key, then re-sign anything inside the compromise window. Keys → Revoke shows how many that is.' },
+  { id: 'term', q: 'Is it "signature service continuity" or "signature validation continuity"?',
+    a: 'Neither phrase is right on its own; they are two different things. Signing service continuity is the ability to keep producing signatures during rotation, failover or maintenance. Signature validation continuity is the ability to keep validating signatures made under old keys. "Old signatures still validate after rotation" is signature validation continuity. "Signature service continuity" is ambiguous, so this app does not use it. An old signature does not need the old private key, only the old trusted public key and enough status information.' },
+  { id: 'trace', q: 'How do I trace a key to its signatures, and tell key validity from signature validity?',
+    a: 'Open Signatures and click any row. You get the key that signed it and its full lifecycle (when it was published, trusted from/until, why it stopped), then three separate answers: was the key allowed to sign at that moment, is the signature mathematically right, and would a verifier accept it today. They can differ: a key retired on schedule leaves old signatures fully valid, a revoked key distrusts only the compromise window. The audit trail ties every signature to who asked and when.', page: 'signatures' },
+  { id: 'ux', q: 'How do users never miss a thing or get lost?',
+    steps: [
+      ['Start here', 'Pick what you want to do; each path lists its steps in order.', 'start'],
+      ['Notices', 'What needs attention now, what to do and by when. The sidebar badge counts warnings.', 'notices'],
+      ['Verifiers', 'Who relies on the bundle and whether each has caught up.', 'consumers'],
+      ['Impact preview', 'Before any rotate, retire or revoke, you see who and what it affects.', 'keys'],
+      ['Trace', 'For any signature, which key and whether it is valid, with the reason.', 'signatures'],
+    ],
+    emergency: 'Honest limits: notices are shown, not pushed (no email or webhook); verifier check-ins prove a bundle was fetched, not applied; and nothing stops a determined operator from ignoring the advice. Nobody should learn about a key change from a failed verification, but only if verifiers check in and someone looks at Notices.' },
+];

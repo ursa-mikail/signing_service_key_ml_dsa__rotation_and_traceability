@@ -1,0 +1,250 @@
+# Labels used on every alert:
+#   severity : critical (page now) | warning (look today) | info (awareness)
+#   area     : integrity | key-management | crypto-policy | availability | posture | trust-distribution
+#   control  : the kind of assurance this alert supports (see README "What is monitored" for the mapping)
+groups:
+  # ═════════════════════════ SECURITY & COMPLIANCE ═════════════════════════
+  - name: signer-security
+    rules:
+      - alert: SignerAuditChainBroken
+        expr: signer_audit_chain_valid == 0
+        labels: { severity: critical, area: integrity, control: audit-integrity }
+        annotations:
+          summary: "AUDIT LOG TAMPERING: the hash chain no longer verifies"
+          description: "The background verifier recomputed the audit chain and found an edited or deleted event. Treat as a security incident: preserve the database, compare with the last externally anchored head hash, see signerd logs for the first bad seq."
+
+      - alert: SignerAuditVerifierStale
+        expr: time() - signer_audit_chain_last_verified_timestamp_seconds > 300
+        for: 1m
+        labels: { severity: warning, area: integrity, control: audit-integrity }
+        annotations:
+          summary: "Audit chain has not been verified for over 5 minutes"
+          description: "Integrity of the audit log is unproven while this fires (verifier stopped, or DB unreachable)."
+
+      - alert: SignerSigningWithoutAudit
+        expr: (sum(increase(signer_signatures_total[10m])) > 0) and on() (increase(signer_audit_head_seq[10m]) == 0)
+        labels: { severity: critical, area: integrity, control: audit-completeness }
+        annotations:
+          summary: "Signatures are being created but the audit log is not advancing"
+          description: "Every signature must have an audit event. This should be impossible (same transaction); investigate immediately."
+
+      - alert: SignerKeyUnwrapFailure
+        expr: increase(signer_key_unwrap_failures_total[5m]) > 0
+        labels: { severity: critical, area: key-management, control: key-protection }
+        annotations:
+          summary: "A private key could not be unwrapped"
+          description: "Wrong MASTER_KEY_HEX, a restored database with a different key, or a corrupted/tampered key row."
+
+      - alert: SignerSelfVerificationFailure
+        expr: increase(signer_sign_self_verify_failures_total[5m]) > 0
+        labels: { severity: critical, area: crypto-policy, control: crypto-correctness }
+        annotations:
+          summary: "A fresh signature failed the service's own verification"
+          description: "Possible memory/hardware fault or crypto-library defect. Stop relying on new signatures until understood."
+
+      - alert: SignerKeyRevoked
+        expr: increase(signer_audit_events_total{action="KEY_REVOKED"}[15m]) > 0
+        labels: { severity: warning, area: key-management, control: key-lifecycle }
+        annotations:
+          summary: "A signing key was revoked"
+          description: "Confirm a replacement is primary (signer_no_primary_key == 0), that the compromise window is recorded, and that verifiers have the new trust_version."
+
+      - alert: SignerNoPrimaryKey
+        expr: signer_no_primary_key == 1
+        for: 1m
+        labels: { severity: critical, area: key-management, control: key-lifecycle }
+        annotations:
+          summary: "There is no primary signing key — Sign without key_id fails"
+          description: "The primary was retired/revoked with no replacement. Promote a pending key (UI: Keys → Make primary, or RotateNow)."
+
+      - alert: SignerPrimaryKeyPastCryptoperiod
+        expr: signer_primary_key_age_seconds > 90 * 86400      # SET TO YOUR POLICY (e.g. NIST SP 800-57 cryptoperiod)
+        for: 10m
+        labels: { severity: warning, area: key-management, control: cryptoperiod }
+        annotations:
+          summary: "The primary signing key is older than the 90-day rotation policy"
+          description: "Rotate (or fix the automatic rotation). Adjust the threshold to your own key-management policy."
+
+      - alert: SignerRotationHalted
+        expr: signer_rotation_halted == 1
+        for: 30m
+        labels: { severity: warning, area: key-management, control: change-control }
+        annotations:
+          summary: "Key rotation has been HALTED for over 30 minutes"
+          description: "A freeze is in effect. Make sure it was intentional and has an owner and an end date."
+
+      - alert: SignerRotationHaltedTooLong
+        expr: signer_rotation_halted == 1
+        for: 24h
+        labels: { severity: critical, area: key-management, control: change-control }
+        annotations:
+          summary: "Key rotation has been halted for over 24 hours"
+          description: "Forgotten freeze: the key is ageing beyond policy."
+
+      - alert: SignerAutoRotationOverdue
+        expr: (signer_rotation_mode{mode="auto"} == 1) and (signer_rotation_halted == 0) and (signer_next_rotation_timestamp_seconds > 0) and (time() - signer_next_rotation_timestamp_seconds > 60)
+        labels: { severity: warning, area: key-management, control: key-lifecycle }
+        annotations:
+          summary: "Automatic rotation is overdue by more than a minute"
+          description: "The scheduler claimed a rotation but it has not completed; see signerd logs (lead time? no pending key? database?)."
+
+      - alert: SignerNoPendingKeyPublished
+        expr: (signer_rotation_mode{mode="auto"} == 1) and (signer_rotation_halted == 0) and (signer_keys{state="PENDING"} == 0)
+        for: 5m
+        labels: { severity: warning, area: trust-distribution, control: key-lifecycle }
+        annotations:
+          summary: "Automatic rotation is on but no next key is pre-published"
+          description: "Verifiers will not know the next key before it signs."
+
+      - alert: SignerRotationRefused
+        expr: increase(signer_rotations_total{outcome=~"lead_time|failed"}[15m]) > 0
+        labels: { severity: warning, area: key-management, control: change-control }
+        annotations:
+          summary: "A rotation attempt was refused or failed"
+          description: "outcome={{ $labels.outcome }} trigger={{ $labels.trigger }}. 'lead_time' means a key was promoted before verifiers had time to learn it."
+
+      - alert: SignerWeakHashAttempts
+        expr: increase(signer_sign_rejections_total{reason="weak_hash"}[15m]) > 5
+        labels: { severity: info, area: crypto-policy, control: crypto-policy-enforcement }
+        annotations:
+          summary: "Repeated attempts to use a pre-hash weaker than the key allows"
+          description: "Misconfigured client, or policy probing."
+
+      - alert: SignerRejectionSpike
+        expr: sum(increase(signer_sign_rejections_total[5m])) > 20
+        labels: { severity: warning, area: crypto-policy, control: access-anomaly }
+        annotations:
+          summary: "Unusual number of rejected Sign requests"
+          description: "Look at signer_sign_rejections_total by reason, then the SIGN_REJECTED events in the audit trail (actor, key, reason)."
+
+      - alert: SignerStaleKeyUsage
+        expr: increase(signer_sign_rejections_total{reason=~"key_revoked|key_pending|key_retired"}[10m]) > 0
+        labels: { severity: info, area: key-management, control: key-lifecycle }
+        annotations:
+          summary: "Callers are still using retired, pending or revoked keys"
+          description: "They pinned a key_id instead of omitting it. Find them in the audit trail and have them omit key_id."
+
+      - alert: SignerDemoKeyStorageInProduction
+        expr: signer_build_info{key_backend=~".*DEMO.*", environment!~"non-production|dev|test|local"} == 1
+        for: 1m
+        labels: { severity: warning, area: posture, control: key-protection }
+        annotations:
+          summary: "Private keys are stored in Postgres in a production-like environment"
+          description: "The demo KeyBackend is active. Use an HSM/KMS-backed backend."
+
+  # ═════════════════════════ END-TO-END TRUST (synthetic canary) ═════════════════════════
+  - name: signer-trust
+    rules:
+      - alert: SignerProbeStepFailing
+        expr: probe_step_success == 0
+        for: 1m
+        labels: { severity: critical, area: availability, control: end-to-end-assurance }
+        annotations:
+          summary: "Canary step '{{ $labels.step }}' is failing"
+          description: "sign/verify = the service is not producing trusted signatures; material = a signature does not verify OFFLINE with the exported key; trust = the trust bundle failed signature/expiry/rollback/continuity checks."
+
+      - alert: SignerProbeStale
+        expr: time() - probe_last_success_timestamp_seconds > 120
+        labels: { severity: critical, area: availability, control: end-to-end-assurance }
+        annotations:
+          summary: "No fully successful canary run for 2 minutes"
+          description: "Either a step is failing or the probe itself stopped."
+
+      - alert: SignerTrustContinuityBroken
+        expr: probe_trust_continuity_ok == 0
+        labels: { severity: critical, area: trust-distribution, control: trust-integrity }
+        annotations:
+          summary: "The trust bundle is not a legal successor of the previous one"
+          description: "A key was deleted, a revocation reverted, or a signing window reopened. Do not trust new bundles until explained."
+
+      - alert: SignerTrustRootChanged
+        expr: increase(probe_trust_root_changed_total[10m]) > 0
+        labels: { severity: critical, area: trust-distribution, control: trust-integrity }
+        annotations:
+          summary: "The trust root key differs from the pinned one"
+          description: "Either an unplanned root rotation or an impersonated service."
+
+      - alert: SignerSigningKeyNotAllowedByBundle
+        expr: probe_signing_key_allowed_by_bundle == 0
+        for: 30s
+        labels: { severity: critical, area: trust-distribution, control: trust-integrity }
+        annotations:
+          summary: "The key that just signed is not allowed by the published trust bundle"
+          description: "Signatures made now would be rejected by verifiers."
+
+      - alert: SignerTrustBundleShortValidity
+        expr: probe_trust_bundle_expires_in_seconds < 3600
+        for: 5m
+        labels: { severity: warning, area: trust-distribution, control: trust-integrity }
+        annotations:
+          summary: "A freshly fetched trust bundle is valid for under an hour"
+          description: "TRUST_TTL_HOURS is very short; verifiers fail closed when it passes."
+
+  # ═════════════════════════ AVAILABILITY & PERFORMANCE ═════════════════════════
+  - name: signer-availability
+    rules:
+      - alert: SignerDown
+        expr: up{job="signer"} == 0
+        for: 30s
+        labels: { severity: critical, area: availability, control: availability }
+        annotations: { summary: "The signing service is not answering Prometheus scrapes" }
+
+      - alert: SignerDatabaseDown
+        expr: signer_db_up == 0
+        for: 30s
+        labels: { severity: critical, area: availability, control: availability }
+        annotations: { summary: "The signer cannot reach Postgres (keys, signatures and audit log live there)" }
+
+      - alert: SignerErrorBudgetFastBurn
+        expr: signer:sign_error_budget_burn:5m > 14.4 and signer:sign_error_budget_burn:1h > 14.4
+        labels: { severity: critical, area: availability, control: availability }
+        annotations:
+          summary: "Sign is burning its 99.9% error budget 14x too fast"
+          description: "Server-side errors only (rejections caused by clients are excluded)."
+
+      - alert: SignerHighErrorRate
+        expr: signer:sign_error_ratio:rate5m > 0.01
+        for: 5m
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "More than 1% of Sign calls fail server-side" }
+
+      - alert: SignerHighLatency
+        expr: signer:sign_latency_seconds:p99_5m > 0.5
+        for: 10m
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "p99 Sign latency above 500 ms" }
+
+      - alert: SignerDatabasePoolWaiting
+        expr: rate(signer_db_pool_wait_seconds_total[5m]) > 0.1
+        for: 5m
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "Requests are waiting for a free database connection" }
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 30s
+        labels: { severity: critical, area: availability, control: availability }
+        annotations: { summary: "Postgres exporter cannot reach the database" }
+
+      - alert: PostgresDeadlocks
+        expr: increase(pg_stat_database_deadlocks{datname="signer"}[10m]) > 0
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "Deadlocks in the signer database" }
+
+      - alert: NginxDown
+        expr: nginx_up == 0
+        for: 30s
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "The UI/API reverse proxy is down" }
+
+      - alert: HttpServerErrors
+        expr: sum(rate(signer_http_requests_total{status=~"5.."}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "REST API is returning 5xx responses" }
+
+      - alert: SignerHighGoroutines
+        expr: go_goroutines{job="signer"} > 5000
+        for: 10m
+        labels: { severity: warning, area: availability, control: availability }
+        annotations: { summary: "Goroutine count is very high (leak or overload)" }

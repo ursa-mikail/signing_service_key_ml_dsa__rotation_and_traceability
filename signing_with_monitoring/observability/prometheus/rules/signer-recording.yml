@@ -1,0 +1,20 @@
+groups:
+  - name: signer-recording
+    rules:
+      - record: signer:sign_requests:rate5m
+        expr: sum by (mode, outcome) (rate(signer_sign_requests_total[5m]))
+      - record: signer:sign_error_ratio:rate5m          # server-side failures only (client rejections are not errors)
+        expr: sum(rate(signer_sign_requests_total{outcome="error"}[5m])) / clamp_min(sum(rate(signer_sign_requests_total[5m])), 1e-9)
+      - record: signer:sign_error_ratio:rate1h
+        expr: sum(rate(signer_sign_requests_total{outcome="error"}[1h])) / clamp_min(sum(rate(signer_sign_requests_total[1h])), 1e-9)
+      - record: signer:sign_latency_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (le) (rate(signer_sign_duration_seconds_bucket{outcome="success"}[5m])))
+      - record: signer:sign_latency_seconds:p50_5m
+        expr: histogram_quantile(0.50, sum by (le) (rate(signer_sign_duration_seconds_bucket{outcome="success"}[5m])))
+      - record: signer:rejections:rate5m
+        expr: sum by (reason) (rate(signer_sign_rejections_total[5m]))
+      # SLO 99.9% of Sign calls must not fail server-side. burn = error ratio / error budget
+      - record: signer:sign_error_budget_burn:5m
+        expr: signer:sign_error_ratio:rate5m / 0.001
+      - record: signer:sign_error_budget_burn:1h
+        expr: signer:sign_error_ratio:rate1h / 0.001

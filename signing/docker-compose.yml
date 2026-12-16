@@ -1,0 +1,60 @@
+name: mldsa-signer
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: signer
+      POSTGRES_PASSWORD: signer
+      POSTGRES_DB: signer
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${PG_PORT:-8483}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U signer -d signer"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build: { context: ./backend, target: signerd }
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://signer:signer@postgres:5432/signer?sslmode=disable
+      # DEMO ONLY: private seeds are stored in Postgres, wrapped with this key.
+      MASTER_KEY_HEX: ${MASTER_KEY_HEX:?run ./mldsa up (it creates .env)}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-16777216}
+      ENFORCE_HASH_STRENGTH: ${ENFORCE_HASH_STRENGTH:-true}
+      DETERMINISTIC_SIGNING: ${DETERMINISTIC_SIGNING:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-non-production}
+      TRUST_FILE_NAME: ${TRUST_FILE_NAME:-signing-np.json}
+      TRUST_CONTEXT: ${TRUST_CONTEXT:-}
+      TRUST_TTL_HOURS: ${TRUST_TTL_HOURS:-168}
+      AUTO_ROTATION_MIN_SECONDS: ${AUTO_ROTATION_MIN_SECONDS:-1}
+      MIN_PUBLISH_LEAD_SECONDS: ${MIN_PUBLISH_LEAD_SECONDS:-0}
+      KEY_MAX_AGE_DAYS: ${KEY_MAX_AGE_DAYS:-90}
+    ports:
+      - "127.0.0.1:${API_PORT:-8481}:8081"
+      - "127.0.0.1:${GRPC_PORT:-8482}:9090"
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:${UI_PORT:-8480}:80"
+
+  # `./mldsa cli …` — command-line client (streams multi-GB files, verifies offline)
+  signctl:
+    profiles: ["tools"]
+    build: { context: ./backend, target: signctl }
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      SIGNER_ADDR: backend:9090
+
+volumes:
+  pgdata:
